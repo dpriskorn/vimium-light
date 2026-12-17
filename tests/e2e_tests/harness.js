@@ -21,13 +21,12 @@
 //
 // Much of Vimium is asynchronous, so check outcomes with tab.waitFor rather than reading state
 // right after sending keys. Prefer asserting on what the user sees (the page, hint markers, the
-// HUD, the Vomnibar) over Vimium's internal state.
+// status HUD) over Vimium's internal state.
 
 import puppeteer from "puppeteer";
 import * as path from "@std/path";
 import * as fs from "@std/fs";
 import * as fileServer from "@std/http/file-server";
-import * as commands from "../../background_scripts/commands.js";
 
 const e2eDir = path.dirname(path.fromFileUrl(import.meta.url));
 const repoRoot = path.resolve(e2eDir, "../..");
@@ -95,7 +94,7 @@ class FixtureServer {
   }
 }
 
-// Vim-style key names, as used in Vimium's key mappings, mapped to Puppeteer key names.
+// Vim-style key names, as used by tests, mapped to Puppeteer key names.
 const namedKeys = {
   esc: "Escape",
   enter: "Enter",
@@ -115,22 +114,37 @@ const namedKeys = {
   pagedown: "PageDown",
   lt: "<",
 };
-// Set the keys F1-F12.
 for (let i = 1; i <= 12; i++) {
   namedKeys[`f${i}`] = `F${i}`;
 }
 
 const modifierKeys = { c: "Control", a: "Alt", m: "Meta", s: "Shift" };
 
-// Parses a key sequence like "gg<c-f>G<esc>" into [{ key, modifiers }] of Puppeteer key names. The
-// sequence is split into keys by the same parser Vimium uses for key mappings.
+// Parses a key sequence like "gg<c-f>G<esc>" into [{ key, modifiers }] of Puppeteer key names.
 export function parseKeys(sequence) {
-  return commands.KeyMappingsParser.parseKeySequence(sequence).map((token) => {
+  const tokens = [];
+  for (let i = 0; i < sequence.length;) {
+    if (sequence[i] === "<") {
+      const end = sequence.indexOf(">", i + 1);
+      if (end > i + 1) {
+        tokens.push(sequence.slice(i, end + 1));
+        i = end + 1;
+        continue;
+      }
+    }
+    tokens.push(sequence[i]);
+    i += 1;
+  }
+  return tokens.map((token) => {
     if (token.length == 1) {
       return { key: token, modifiers: [] };
     }
-    // A token like "<esc>", "<c-f>", or "<c-->". The parser has lowercased the modifiers and names.
-    const [, modifierString, name] = token.match(/^<((?:[a-z]-)*)(.+)>$/);
+    // A token like "<esc>", "<c-f>", or "<c-->". Modifiers and names are case-insensitive.
+    const lowerToken = token.toLowerCase();
+    const [, modifierString, name] = lowerToken.match(/^<((?:[a-z]-)*)(.+)>$/) || [];
+    if (modifierString == null) {
+      throw new Error(`Unknown key "${token}" in key sequence "${sequence}"`);
+    }
     const modifiers = modifierString.split("-").filter((m) => m != "").map((m) => {
       const modifier = modifierKeys[m];
       if (!modifier) {
@@ -138,7 +152,9 @@ export function parseKeys(sequence) {
       }
       return modifier;
     });
-    const key = name.length == 1 ? name : namedKeys[name];
+    const key = name.length == 1
+      ? (token.endsWith(">") && token[1] != "<" ? token.slice(-2, -1) : name)
+      : namedKeys[name];
     if (!key) {
       throw new Error(`Unknown key "<${name}>" in key sequence "${sequence}"`);
     }
@@ -243,7 +259,7 @@ export class Tab {
     }
   }
 
-  // Types text into whatever has focus, e.g. the Vomnibar or the find-mode input.
+  // Types text into whatever has focus.
   async type(text) {
     await this.page.keyboard.type(text);
   }
@@ -296,44 +312,37 @@ export class Tab {
     }
   }
 
-  // Returns the frame of one of Vimium's UI components (HUD, Vomnibar, help dialog) if it's
-  // visible, or null.
-  async visibleUIComponentFrame(className) {
-    const iframe = await this.page.$(`>>> iframe.${className}.vimium-ui-component-visible`);
-    return iframe ? await iframe.contentFrame() : null;
+  // Toggles Vimium for this tab through the background, as clicking the toolbar icon does.
+  // Returns the new disabled state.
+  async toggleVimium() {
+    return await this.harness.evalInBackground(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      return await globalThis.VimiumBackground.toggleVimiumForTab(tab.id);
+    });
   }
 
-  // Returns { text, findMode, prompt } for the HUD, or null if the HUD isn't showing. `findMode`
-  // is true when find mode's input is showing and focused, i.e. ready to be typed into. `text`
-  // includes the find query and match count. `prompt` is the character shown before the query.
-  async hud() {
-    const frame = await this.visibleUIComponentFrame("vimium-hud-frame");
-    if (!frame) {
-      return null;
-    }
-    return await frame.$eval("#hud", (el) => {
-      const input = document.getElementById("hud-find-input");
+  // Returns the toolbar action state for this tab.
+  async actionState() {
+    return await this.harness.evalInBackground(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
       return {
-        text: el.textContent.trim(),
-        findMode: el.classList.contains("hud-find") && document.hasFocus() &&
-          document.activeElement?.id == "hud-find-input",
-        prompt: input && JSON.parse(getComputedStyle(input, "::before").content),
+        disabled: globalThis.VimiumBackground.isTabDisabled(tab.id),
+        badgeText: await chrome.action.getBadgeText({ tabId: tab.id }),
+        title: await chrome.action.getTitle({ tabId: tab.id }),
       };
     });
   }
 
-  // Returns { query, completions } for the Vomnibar, or null if it isn't showing. `completions`
-  // holds the text of each completion item.
-  async vomnibar() {
-    const frame = await this.visibleUIComponentFrame("vomnibar-frame");
-    if (!frame) {
+  // Returns { text } for Vimium's status HUD, or null if it isn't showing.
+  async hud() {
+    const host = await this.page.$("vimium-status-hud");
+    if (!host) {
       return null;
     }
-    return await frame.evaluate(() => ({
-      query: document.querySelector("#vomnibar input").value,
-      completions: Array.from(document.querySelectorAll("#vomnibar li"))
-        .map((li) => li.textContent.trim()),
-    }));
+    const text = await host.evaluate((el) =>
+      el.shadowRoot?.querySelector(".status")?.textContent.trim() ?? ""
+    );
+    return { text };
   }
 
   // Waits for an async predicate to become truthy, and returns its value.
@@ -372,47 +381,18 @@ export class Harness {
     return await this.worker.evaluate(fn, ...args);
   }
 
-  // Sets Vimium's settings to the defaults plus `overrides`, and waits for the background page to
-  // apply them. Content scripts read settings when a page loads, so call this before Tab.load.
-  async setSettings(overrides = {}) {
-    await this.evalInBackground(async (overrides) => {
-      const Settings = globalThis.Settings;
-      await Settings.onLoaded();
-      const current = Settings.getSettings();
-      // Without settingsVersion, Settings would treat this as pre-2.0 settings and migrate them.
-      const desired = Object.assign(structuredClone(Settings.defaultOptions), overrides, {
-        settingsVersion: current.settingsVersion,
-      });
-      const isUnchanged = Object.keys(desired)
-        .every((k) => JSON.stringify(desired[k]) == JSON.stringify(current[k]));
-      if (isUnchanged) {
-        return;
-      }
-      // The background page re-parses key mappings asynchronously after a settings change, and
-      // publishes them to session storage. Wait for that, so the next page load sees them.
-      const getKeyState = async () =>
-        JSON.stringify(
-          (await chrome.storage.session.get("normalModeKeyStateMapping")).normalModeKeyStateMapping,
-        );
-      const keyStateBefore = await getKeyState();
-      await Settings.setSettings(desired);
-      if (desired.keyMappings != current.keyMappings) {
-        const deadline = Date.now() + 1000;
-        while (await getKeyState() == keyStateBefore && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, 10));
-        }
-      }
-    }, overrides);
-  }
+  // Kept for compatibility with tests written for the full Vimium. This minimal build has no
+  // configurable settings.
+  async setSettings(_overrides = {}) {}
 
   // Returns the URLs of all open tabs.
   async tabUrls() {
     return await this.evalInBackground(async () =>
-      (await chrome.tabs.query({})).map((tab) => tab.url)
+      (await chrome.tabs.query({})).map((tab) => tab.url ?? tab.pendingUrl ?? "")
     );
   }
 
-  // Resets state between tests: default settings, and a single fresh tab.
+  // Resets state between tests and opens a single fresh tab.
   async newTab() {
     await this.setSettings({});
     const oldPages = await this.browser.pages();

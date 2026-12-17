@@ -1,29 +1,23 @@
 import "./test_helper.js";
-import "../../lib/keyboard_utils.js";
-import "../../lib/settings.js";
-import "../../content_scripts/mode.js";
+import "../../lib/rect.js";
+import "../../lib/dom_utils.js";
 import "../../content_scripts/link_hints.js";
 
-context("With insufficient link characters", () => {
-  setup(async () => {
-    await Settings.onLoaded();
+context("AlphabetHints", () => {
+  should("generate unique, fixed-length hints", () => {
+    const matcher = new globalThis.AlphabetHints();
+    for (const count of [1, 2, 10, 20, 21, 100]) {
+      const hints = matcher.hintStrings(count);
+      assert.equal(hints.length, count);
+      assert.equal(new Set(hints).size, count);
+    }
   });
 
-  teardown(async () => {
-    await Settings.clear();
-  });
-
-  should("throw error in AlphabetHints", async () => {
-    await Settings.set("linkHintCharacters", "ab");
-    new AlphabetHints();
-    await Settings.set("linkHintCharacters", "a");
-    assert.throwsError(() => new AlphabetHints(), "Error");
-  });
-
-  should("throw error in FilterHints", async () => {
-    await Settings.set("linkHintNumbers", "12");
-    new FilterHints();
-    await Settings.set("linkHintNumbers", "1");
-    assert.throwsError(() => new FilterHints(), "Error");
+  should("match hints by typed prefix", () => {
+    const matcher = new globalThis.AlphabetHints();
+    const markers = ["sa", "sd", "fa"].map((hintString) => ({ hintString }));
+    matcher.pushKeyChar("s");
+    const { linksMatched } = matcher.getMatchingHints(markers);
+    assert.equal(linksMatched.length, 2);
   });
 });

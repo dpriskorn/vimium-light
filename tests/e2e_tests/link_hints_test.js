@@ -24,6 +24,8 @@ context("link hints", () => {
       return urls.length == 2 &&
         urls.some((url) => url.endsWith("/fixtures/link_destination.html"));
     }, { message: "a second tab with the target page" });
+    // F opens the link in a background tab, leaving the current tab in place.
+    assert.isFalse(tab.url().endsWith("/fixtures/link_destination.html"));
   });
 
   should("hint links inside a same-origin iframe", async ({ tab }) => {
@@ -51,5 +53,36 @@ context("link hints", () => {
     await tab.keys("f");
     // One for each link, plus one for the frame's body, which lets the user focus the frame.
     assert.equal(3, (await tab.hintMarkers()).length);
+  });
+
+  should("follow a link inside an iframe", async ({ tab }) => {
+    const frameSrc = tab.harness.server.addInlinePage(
+      `<a href="/fixtures/link_destination.html" target="_top">in frame</a>`,
+    );
+    await tab.load(
+      `<a href="/fixtures/link_destination.html">top</a><iframe src="${frameSrc}"></iframe>`,
+    );
+    await tab.keys("f");
+    const markers = await tab.hintMarkers();
+    assert.equal(3, markers.length);
+    // Markers are: top link, iframe body (for focusing the frame), iframe link.
+    await tab.keys(markers[2]);
+    await tab.waitFor(() => tab.path() == "/fixtures/link_destination.html");
+  });
+
+  should("cancel hint mode in all frames with Escape", async ({ tab }) => {
+    const frameSrc = tab.harness.server.addInlinePage(
+      `<a href="/fixtures/link_destination.html" target="_top">in frame</a>`,
+    );
+    await tab.load(
+      `<a href="/fixtures/link_destination.html">top</a><iframe src="${frameSrc}"></iframe>`,
+    );
+    await tab.keys("f");
+    assert.equal(3, (await tab.hintMarkers()).length);
+    await tab.keys("<esc>");
+    await tab.waitFor(async () => (await tab.hintMarkers())?.length == 0, {
+      timeoutMs: 1000,
+    });
+    assert.isFalse(tab.url().endsWith("/fixtures/link_destination.html"));
   });
 });

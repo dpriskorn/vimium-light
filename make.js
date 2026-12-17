@@ -4,14 +4,10 @@
 import * as fs from "@std/fs";
 import * as path from "@std/path";
 import * as drake from "drake";
-import puppeteer from "puppeteer";
-// We use a vendored version of shoulda, rather than jsr:@philc/shoulda, because shoulda.js is used
-// in dom_tests.js which is loaded by Puppeteer, which doesn't have access to Deno's module system.
+// We use a vendored version of shoulda, rather than jsr:@philc/shoulda, because tests import it
+// directly without a package manager.
 import * as shoulda from "./tests/vendor/shoulda.js";
 import JSON5 from "json5";
-import * as denoDom from "@b-fuze/deno-dom";
-import * as fileServer from "@std/http/file-server";
-import * as firefoxDev from "./build_scripts/firefox_dev.js";
 
 const projectPath = new URL(".", import.meta.url).pathname;
 
@@ -40,19 +36,20 @@ async function shell(procName, argsArray = []) {
 
 function createChromeManifest(manifest) {
   manifest = structuredClone(manifest);
-  const firefoxOnlyPermissions = ["clipboardRead", "clipboardWrite"];
-  manifest.permissions = manifest.permissions.filter((p) => !firefoxOnlyPermissions.includes(p));
   delete manifest.background.scripts;
   delete manifest.browser_specific_settings;
-  delete manifest.action.default_area;
+  if (manifest.action) {
+    delete manifest.action.default_area;
+  }
   return manifest;
 }
 
 function createFirefoxManifest(manifest) {
   manifest = structuredClone(manifest);
 
-  // The favicon permission is not yet supported by Firefox.
-  manifest.permissions = manifest.permissions.filter((p) => p != "favicon");
+  if (manifest.permissions) {
+    manifest.permissions = manifest.permissions.filter((p) => p != "favicon");
+  }
   delete manifest.background.service_worker;
 
   // Firefox supports SVG icons.
@@ -67,9 +64,11 @@ function createFirefoxManifest(manifest) {
     },
   });
 
-  Object.assign(manifest.action, {
-    "default_icon": "icons/action_disabled.svg",
-  });
+  if (manifest.action) {
+    Object.assign(manifest.action, {
+      "default_icon": "icons/icon.svg",
+    });
+  }
 
   return manifest;
 }
@@ -132,14 +131,18 @@ function getPathsFromManifest(manifest) {
     files = files.concat(manifest.background.scripts);
   }
 
-  files.push(manifest.options_ui.page);
-  files.push(manifest.action.default_popup);
+  if (manifest.options_ui?.page) {
+    files.push(manifest.options_ui.page);
+  }
+  if (manifest.action?.default_popup) {
+    files.push(manifest.action.default_popup);
+  }
 
   // The shape of the default_icon structure is different in Chrome vs. Firefox.
-  const icon = manifest.action.default_icon;
+  const icon = manifest.action?.default_icon;
   if (typeof icon === "string") {
     files.push(icon);
-  } else {
+  } else if (icon) {
     files = files.concat(Object.values(icon));
   }
 
@@ -152,7 +155,7 @@ function getPathsFromManifest(manifest) {
     }
   }
 
-  for (const obj of manifest.web_accessible_resources) {
+  for (const obj of manifest.web_accessible_resources || []) {
     for (const resource of (obj.resources)) {
       // Skip files with glob patterns.
       if (resource.includes("*")) {
@@ -178,15 +181,10 @@ async function buildStorePackage() {
     ".*",
     "CREDITS",
     "MIT-LICENSE.txt",
-    "build_scripts",
     "dist",
     "make.js",
     "deno.json",
     "deno.lock",
-    // These reload scripts are used for development only and shouldn't appear in the build.
-    "reload.html",
-    "reload.js",
-    "test_harnesses",
     "tests",
   ];
 
@@ -223,7 +221,7 @@ async function buildStorePackage() {
   // Exclude PNG icons from the Firefox build, because we use the SVG directly.
   await shell("bash", [
     "-c",
-    `${zipCommand} ../firefox/vimium-firefox-${version}.zip . -x icons/*.png`,
+    `${zipCommand} ../firefox/vimium-light-firefox-${version}.zip . -x icons/*.png`,
   ]);
 
   await checkFilesFromManifestArePresent(firefoxManifest);
@@ -232,17 +230,17 @@ async function buildStorePackage() {
   await writeDistManifest(chromeManifest);
   await shell("bash", [
     "-c",
-    `${zipCommand} ../chrome-store/vimium-chrome-store-${version}.zip .`,
+    `${zipCommand} ../chrome-store/vimium-light-chrome-store-${version}.zip .`,
   ]);
 
   // Build the Chrome Store dev package.
   await writeDistManifest(Object.assign({}, chromeManifest, {
-    name: "Vimium Canary",
-    description: "This is the development branch of Vimium (it is beta software).",
+    name: "Vimium light Canary",
+    description: "This is the development branch of Vimium light (it is beta software).",
   }));
   await shell("bash", [
     "-c",
-    `${zipCommand} ../chrome-canary/vimium-canary-${version}.zip .`,
+    `${zipCommand} ../chrome-canary/vimium-light-canary-${version}.zip .`,
   ]);
 }
 
@@ -259,69 +257,6 @@ async function runUnitTests() {
   return await shoulda.run();
 }
 
-function setupPuppeteerPageForTests(page) {
-  // The "console" event emitted has arguments which are promises. To obtain the values to be
-  // printed, we must resolve those promises. However, if many console messages are emitted at once,
-  // resolving the promises often causes the console.log messages to be printed out of order. Here,
-  // we use a queue to strictly enforce that the messages appear in the order in which they were
-  // logged.
-  const messageQueue = [];
-  let processing = false;
-  const processMessageQueue = async () => {
-    while (messageQueue.length > 0) {
-      const values = await Promise.all(messageQueue.shift());
-      console.log(...values);
-    }
-    processing = false;
-  };
-  page.on("console", (msg) => {
-    const values = msg.args().map((a) => a.jsonValue());
-    messageQueue.push(values);
-    if (!processing) {
-      processing = true;
-      processMessageQueue();
-    }
-  });
-
-  page.on("error", (err) => {
-    // NOTE(philc): As far as I can tell, this handler never gets executed.
-    console.error(err);
-  });
-  // pageerror catches the same events that window.onerror would, like JavaScript parsing errors.
-  page.on("pageerror", (error) => {
-    // This is an arbitrary field we're writing to the page object.
-    page.receivedErrorOutput = true;
-    // Whatever type error is, it requires toString() to print the message.
-    console.log(error.toString());
-  });
-  page.on("requestfailed", (request) => {
-    console.log(`${request.failure().errorText} ${request.url()}`);
-  });
-}
-
-// Navigates the Puppeteer `page` to `url` and invokes shoulda.run().
-async function runPuppeteerTest(page, url) {
-  page.goto(url);
-  await page.waitForNavigation({ waitUntil: "load" });
-  const success = await page.evaluate(async () => {
-    return await shoulda.run();
-  });
-  return success;
-}
-
-drake.desc("Download and parse list of top-level domains (TLDs)");
-drake.task("fetch-tlds", [], async () => {
-  const suffixListUrl = "https://www.iana.org/domains/root/db";
-  const response = await fetch(suffixListUrl);
-  const text = await response.text();
-  const doc = new denoDom.DOMParser().parseFromString(text, "text/html");
-  const els = doc.querySelectorAll("span.domain.tld");
-  // Each span contains a TLD, e.g. ".com". Trim off the leading period.
-  const domains = Array.from(els).map((el) => el.textContent.slice(1));
-  const str = domains.join("\n");
-  await Deno.writeTextFile("./resources/tlds.txt", str);
-});
-
 drake.desc("Run unit tests");
 drake.task("test-unit", [], async () => {
   const success = await runUnitTests();
@@ -330,94 +265,8 @@ drake.task("test-unit", [], async () => {
   }
 });
 
-function isPortAvailable(number) {
-  try {
-    const listener = Deno.listen({ port: number });
-    listener.close();
-    return true;
-  } catch (_error) {
-    return false;
-  }
-}
-
-function getAvailablePort() {
-  const min = 7000;
-  const max = 65535;
-  let count = 0;
-  const getRandomInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
-  let port = getRandomInt(min, max);
-  while (!isPortAvailable(port) && count < max - min) {
-    port++;
-    if (port > max) {
-      port = min;
-    }
-    if (isPortAvailable(port)) {
-      return port;
-    }
-    count++;
-    if (count >= max - min) {
-      throw new Error(`No port is available in the range ${min} - ${max}`);
-    }
-  }
-  return port;
-}
-
-async function testDom() {
-  const port = getAvailablePort();
-  let served404 = false;
-  const httpServer = Deno.serve({ port }, async (req) => {
-    const url = new URL(req.url);
-    let path = decodeURIComponent(url.pathname);
-    if (path.startsWith("/")) {
-      path = "." + path;
-    }
-    if (!(await fs.exists(path))) {
-      console.error("dom-tests: requested missing file (not found):", path);
-      served404 = true;
-      return new Response(null, { status: 404 });
-    } else {
-      return fileServer.serveFile(req, path);
-    }
-  });
-
-  const files = ["dom_tests.html"];
-  const browser = await puppeteer.launch();
-  let success = true;
-  for (const file of files) {
-    const page = await browser.newPage();
-    console.log("Running", file);
-    setupPuppeteerPageForTests(page);
-    const url = `http://localhost:${port}/tests/dom_tests/${file}?dom_tests=true`;
-    const result = await runPuppeteerTest(page, url);
-    success = success && result;
-    if (served404) {
-      console.log(`${file} failed: a background or content script requested a missing file.`);
-    }
-    if (page.receivedErrorOutput) {
-      console.log(`${file} failed: there was a page level error.`);
-      success = false;
-    }
-    // If we close the puppeteer page (tab) via page.close(), we can get innocuous but noisy output
-    // like this:
-    // net::ERR_ABORTED http://localhost:43524/pages/hud_page.html?dom_tests=true
-    // There's probably a way to prevent that, but as a work around, we avoid closing the page.
-    // browser.close() will close all of its owned pages.
-  }
-  // NOTE(philc): At one point in development, I noticed that the output from Deno would suddenly
-  // pause, prior to the tests fully finishing, so closing the browser here may be racy. If it
-  // occurs again, we may need to add "await delay(200)".
-  await browser.close();
-  await httpServer.shutdown();
-  if (served404 || !success) {
-    drake.abort("test-dom failed.");
-  }
-}
-
-drake.desc("Run DOM tests");
-drake.task("test-dom", [], testDom);
-
-drake.desc("Run unit and DOM tests");
-drake.task("test", ["test-unit", "test-dom"]);
+drake.desc("Run unit tests");
+drake.task("test", ["test-unit"]);
 
 // The e2e harness is imported lazily, so that tasks which don't need it don't pay for its imports.
 async function runE2ETests(testNameFilter) {
@@ -487,21 +336,8 @@ drake.task("check", [], async () => {
 drake.desc(
   "Builds a zip file for submission to the Chrome and Firefox stores. The output is in dist/",
 );
-drake.task("package", ["write-command-listing"], async () => {
+drake.task("package", [], async () => {
   await buildStorePackage();
-});
-
-drake.desc("Build a static version of command_listing.html, to be hosted on vimium.gihub.io");
-drake.task("write-command-listing", [], async () => {
-  // Run this script in a separate shell so it doesn't pollute our JS environment.
-  await shell("./build_scripts/write_command_listing_page.js", []);
-});
-
-drake.desc(
-  "Launches Firefox with a dev profile and Vimium installed, or reloads Vimium if it's running",
-);
-drake.task("run-firefox-dev", [], async () => {
-  await firefoxDev.run(projectPath);
 });
 
 drake.desc("Enable the git hooks in .githooks, e.g. the pre-push hook which runs `check`");
